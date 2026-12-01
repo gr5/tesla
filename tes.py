@@ -1,4 +1,5 @@
 tes_version="tes v16"
+quiet_mode=False
 
 #v16 - Cache is moved from default of 5 seconds to 12 seconds
 #v15 - Make it so that this is now also a webserver (see tes_web.py)
@@ -13,7 +14,6 @@ tes_version="tes v16"
 #v11 - sends status to php website every minute - running and tested by powering main breaker on 4/13/2025
 #v10 - detecting internet down.  If grid down, notify() keeps trying until internet back up 3/2/2025, started again 4/13/2025 for several hours
 #v9 - reduced notifications  2/2/2025  reverted to this version 3/4/2025
-print("tes_version")
 import pypowerwall
 import time
 import http.client, http.cookies, urllib, json
@@ -42,39 +42,84 @@ prev_freq=60
 prev_battery_level=100
 prev_grid_stat="UP" # assume it's up.  Don't notify power is up if we just started up this program
 bPrev_grid_up=True  # assume it's up.  Don't notify power is up if we just started up this program
-quiet_mode=False
 force_grid_down_test=False   # -t1: web /data reports grid DOWN for display testing
 notify_datetime=False
 down_datetime=False
 
 pypowerwall.set_debug(False)
 
+
+def debug_print(*args, **kwargs):
+    """Print to the console only when quiet_mode is False."""
+    if not quiet_mode:
+        print(*args, **kwargs)
+
     
 def print_to_string(*args, **kwargs):
     output = io.StringIO()
-    print(*args, file=output, **kwargs)
+    sep = kwargs.get('sep', ' ')
+    end = kwargs.get('end', '\n')
+    output.write(sep.join(str(a) for a in args) + end)
     contents = output.getvalue()
     output.close()
     return contents
 
+def pw_is_connected():
+    """Return True if the shared pypowerwall object reports connected.
+
+    This only emits debug output for the failure modes we are trying to
+    distinguish; a normal successful check stays quiet.
+    """
+    global pw
+    if not pw:
+        return False
+    try:
+        return pw.is_connected()
+    except Exception as exc:
+        debug_print("pw_is_connected: pw.is_connected() raised %s: %s" %
+                    (type(exc).__name__, exc))
+        return False
+
+
 def tesla_connect():
     global pw
-    pw = pypowerwall.Powerwall(host,password,email,timezone,cache_expire)
-    if pw:
-        if not quiet_mode:
-            print("Just got new api session")
+    debug_print("tesla_connect: creating a new pypowerwall session for host %s" % host)
+    try:
+        pw = pypowerwall.Powerwall(host,password,email,timezone,cache_expire)
+    except Exception as exc:
+        pw = False
+        debug_print("tesla_connect: EXCEPTION creating Powerwall object: %s: %s" %
+                    (type(exc).__name__, exc))
+        return
+
+    if not pw:
+        debug_print("tesla_connect: pypowerwall.Powerwall() returned a false/None object")
+        return
+
+    debug_print("tesla_connect: Powerwall object created (mode=%s, cloudmode=%s); checking pw.is_connected()" %
+                (getattr(pw, 'mode', '?'), getattr(pw, 'cloudmode', '?')))
+    if pw_is_connected():
+        debug_print("tesla_connect: SUCCESS - new session is connected to the powerwall")
+    else:
+        debug_print("tesla_connect: FAILURE - object was created but pw.is_connected() returned False (no working session)")
+
 
 #pass True or False    
 def go_offgrid(b):
     global pw
     global pw_connected
     
-    if not pw or not pw.is_connected():
+    if not pw or not pw_is_connected():
+        debug_print("go_offgrid: powerwall not connected; calling tesla_connect()")
         tesla_connect()
     
-    if not pw.is_connected():
-        print("can't connect to powerwall")
-        return;
+    if not pw:
+        debug_print("go_offgrid: can't connect to powerwall (no pypowerwall object)")
+        return
+
+    if not pw_is_connected():
+        debug_print("go_offgrid: can't connect to powerwall (pw.is_connected() returned False)")
+        return
 
     pw_connected=True;
  
@@ -94,59 +139,116 @@ def tesla_loop(b_send_status = False):
     global prev_freq
     global down_datetime
     global notify_datetime
-    
-    if not pw or not pw.is_connected():
+    global bPrev_grid_up
+
+    # ---- connection / session debugging ----
+    if not pw:
+        debug_print("tesla_loop: pw is %r; no pypowerwall object exists - calling tesla_connect()" % pw)
         tesla_connect()
-    
-    if not pw.is_connected():
+    elif not pw_is_connected():
+        debug_print("tesla_loop: existing pypowerwall object is not connected - calling tesla_connect() to try a new session")
+        tesla_connect()
+
+    if not pw:
+        debug_print("tesla_loop: tesla_connect() did not create a pypowerwall object")
         if pw_connected:
             pw_connected=False
-            if not quiet_mode:
-                print("can't connect to powerwall - waiting 20 seconds")
+            debug_print("can't connect to powerwall - waiting 20 seconds (no pypowerwall object)")
         time.sleep(20) #wait  - powerwall may be rebooting or network down
-        return;
+        return
 
-    pw_connected=True;
+    if not pw_is_connected():
+        if pw_connected:
+            pw_connected=False
+            debug_print("can't connect to powerwall - waiting 20 seconds (pw.is_connected() returned False)")
+        time.sleep(20) #wait  - powerwall may be rebooting or network down
+        return
+
+    pw_connected=True
+
+    # ---- pull sensor data with explicit failure reporting ----
+    try:
+        uptime = pw.uptime()
+        grid = pw.grid()
+        solar = pw.solar()
+        battery = pw.battery()
+        home = pw.home()
+        battery_level = pw.level()
+        grid_status = pw.grid_status()
+        battery_verbose = pw.battery(verbose=True)
+    except Exception as exc:
+        debug_print("tesla_loop: EXCEPTION while reading powerwall data: %s: %s" %
+                    (type(exc).__name__, exc))
+        if pw_connected:
+            pw_connected=False
+        debug_print("can't connect to powerwall - waiting 20 seconds (exception while reading data)")
+        time.sleep(20)
+        return
+
+    # pypowerwall normally returns None instead of raising on a timed-out or
+    # refused request, so check each value explicitly.
+    missing = []
+    for name, value in (("grid", grid), ("solar", solar),
+                        ("battery", battery), ("home", home)):
+        if value is None:
+            missing.append(name)
+    if missing:
+        debug_print("tesla_loop: pw.is_connected() was True, but the powerwall returned no data for: %s "
+                    "(grid=%r solar=%r battery=%r home=%r) - skipping this cycle "
+                    "(no new session requested yet; connection will be re-checked next loop)" %
+                    (", ".join(missing), grid, solar, battery, home))
+        time.sleep(20)
+        return
+
+    if battery_level is None:
+        debug_print("tesla_loop: pw.level() returned None - skipping this cycle")
+        time.sleep(20)
+        return
+
+    if grid_status is None:
+        debug_print("tesla_loop: pw.grid_status() returned None - skipping this cycle")
+        time.sleep(20)
+        return
 
     # Some System Info
     #print("Site Name: %s - Firmware: %s - DIN: %s" % (pw.site_name(), pw.version(), pw.din()))
-    if not quiet_mode:
-        print("System Uptime: %s\n" % pw.uptime())
-
-    # Pull Sensor Power Data
-    grid = pw.grid()
-    solar = pw.solar()
-    battery = pw.battery()
-    home = pw.home()
+    debug_print("System Uptime: %s\n" % uptime)
 
     # Display Data
-    if not quiet_mode:
-        print("Battery power level: %0.0f%%" % pw.level() + "     grid stat: "+pw.grid_status())
+    debug_print("Battery power level: %0.0f%%" % battery_level + "     grid stat: "+grid_status)
     #print("Combined power metrics: %r" % pw.power())
     
     # Display Power in kW
-    if not quiet_mode:
-        print("Grid Power: %0.2fkW" % (float(grid)/1000.0))
-        print("Solar Power: %0.2fkW" % (float(solar)/1000.0))
-        print("Battery Power: %0.2fkW" % (float(battery)/1000.0))
-        print("Home Power: %0.2fkW" % (float(home)/1000.0))
-        print("")
+    debug_print("Grid Power: %0.2fkW" % (float(grid)/1000.0))
+    debug_print("Solar Power: %0.2fkW" % (float(solar)/1000.0))
+    debug_print("Battery Power: %0.2fkW" % (float(battery)/1000.0))
+    debug_print("Home Power: %0.2fkW" % (float(home)/1000.0))
+    debug_print("")
     
     #print("temps: "+str(pw.temps())) #not supported
 
-    strstat = tes_version+"<br>"
     freq=0
-    a = pw.battery(verbose=True)
-    if a and 'frequency' in a:
-        freq=a['frequency']
-        if not quiet_mode:
-            print("Frequency: %0.3fHz" % freq)
-        if b_send_status:
-            strstat += print_to_string("Frequency: %0.3fHz<br>" % freq)
+    freq_available = False
+    if isinstance(battery_verbose, dict) and 'frequency' in battery_verbose:
+        try:
+            freq = float(battery_verbose['frequency'])
+            freq_available = True
+        except (TypeError, ValueError):
+            debug_print("tesla_loop: could not convert battery frequency %r to float" %
+                        battery_verbose['frequency'])
+    else:
+        debug_print("tesla_loop: battery(verbose=True) did not return a usable 'frequency' field (returned %r)" %
+                    battery_verbose)
+
+    if freq_available:
+        debug_print("Frequency: %0.3fHz" % freq)
 
     if b_send_status:
-        strstat += print_to_string("Powerwall Uptime: %s<br>" % pw.uptime())
-        strstat += print_to_string("Battery power level: %0.0f%%<br>" % pw.level() + "     grid stat: "+pw.grid_status())
+        strstat = tes_version+"<br>"
+        if freq_available:
+            strstat += print_to_string("Frequency: %0.3fHz<br>" % freq)
+        strstat += print_to_string("Powerwall Uptime: %s<br>" % uptime)
+        strstat += print_to_string("Battery power level: %0.0f%%<br>" % battery_level + "     grid stat: "+grid_status)
         strstat += print_to_string("Grid Power: %0.2fkW<br>" % (float(grid)/1000.0))
         strstat += print_to_string("Solar Power: %0.2fkW<br>" % (float(solar)/1000.0))
         strstat += print_to_string("Home Power: %0.2fkW<br>" % (float(home)/1000.0))
@@ -162,33 +264,32 @@ def tesla_loop(b_send_status = False):
         
 
     #print("test battery discharge rate %0.2fkW freq: %0.3fHz" % (float(battery)/1000.0,float(freq) ))
-    if (pw.grid_status() != prev_grid_stat and pw.grid_status() != 'SYNCING'):
-        if pw.grid_status() == 'DOWN':
+    if (grid_status != prev_grid_stat and grid_status != 'SYNCING'):
+        if grid_status == 'DOWN':
             down_datetime = datetime.now()
             bPrev_grid_up = False
         if (bPrev_grid_up == False):
             # send notice
-            if (notify("GRID POWER  "+pw.grid_status() ) == False):
-                prev_grid_stat = pw.grid_status() # only update prev_grid_stat if notification went through
-                bPrev_grid_up = (pw.grid_status == "UP");
+            if (notify("GRID POWER  "+grid_status ) == False):
+                prev_grid_stat = grid_status # only update prev_grid_stat if notification went through
+                bPrev_grid_up = (grid_status == "UP")
 
-    if (pw.grid_status == 'UP'):
-        if (abs(pw.level() - prev_battery_level) > 15) and (pw.level()>99 or pw.level()<15): # 15% power level change
-            prev_battery_level = pw.level()
-            notify_vibrate("battery: %0.0f%%" % (pw.level(),float(freq)));
-    if (pw.grid_status == 'DOWN'):
+    if (grid_status == 'UP'):
+        if (abs(battery_level - prev_battery_level) > 15) and (battery_level>99 or battery_level<15): # 15% power level change
+            prev_battery_level = battery_level
+            notify_vibrate("battery: %0.0f%%" % battery_level)
+    if (grid_status == 'DOWN'):
         if abs(freq - prev_freq)>2: #change in frequency
             prev_freq = freq
-            prev_battery_level = pw.level()
-            notify_vibrate("battery percent charge: %0.0f%% freq: %0.3fHz" % (pw.level(),float(freq)));
+            prev_battery_level = battery_level
+            notify_vibrate("battery percent charge: %0.0f%% freq: %0.3fHz" % (battery_level,float(freq)))
 
-        if abs(pw.level() - prev_battery_level) > 15: # 15% power level change
-            prev_battery_level = pw.level()
-            notify_vibrate("battery percent charge: %0.0f%% freq: %0.3fHz" % (pw.level(),float(freq)));
+        if abs(battery_level - prev_battery_level) > 15: # 15% power level change
+            prev_battery_level = battery_level
+            notify_vibrate("battery percent charge: %0.0f%% freq: %0.3fHz" % (battery_level,float(freq)))
 
-    if not quiet_mode:
-        print("") 
-        print("") 
+    debug_print("") 
+    debug_print("") 
         
 def start_loop():
     while True:
@@ -255,7 +356,7 @@ def getStatus():
         resp_text = response.read().decode('utf-8')
     finally:
         conn.close()
-    print(resp_text)
+    debug_print(resp_text)
 
 
 def setTestTunnel(val,ip=''):
@@ -306,8 +407,7 @@ def notify(msg):  #send notification to george's phone
             "message": msg,
           }), { "Content-type": "application/x-www-form-urlencoded" })
         response=conn.getresponse()
-        if not quiet_mode:
-            print("notify status: "+str(response.status));
+        debug_print("notify status: "+str(response.status));
     except (Exception):
         conn.close()
         return True
@@ -338,10 +438,10 @@ def tunnel_loop():
     setTestTunnel(0) #clear this flag so we don't get in an infinite loop of creating tunnels
     
     if re.match('^[0-9\.]*$',ip) == False:
-        print("error with ip: "+ip)
+        debug_print("error with ip: "+ip)
         return
     str='ssh -fN -R localhost:8023:localhost:22 -p '+cred.tunnel_port+' '+cred.username+'@'+ip;
-    print(str)
+    debug_print(str)
     os.system(str)
     
 
@@ -371,7 +471,7 @@ def handle_web_command(cmd):
     """
     global last_web_command
     last_web_command = cmd
-    print("tes_web command received: %r" % cmd)
+    debug_print("tes_web command received: %r" % cmd)
     return {"accepted": True}
 
 
@@ -379,10 +479,12 @@ if __name__ == "__main__":
     for i in range(1, len(sys.argv)):
         if sys.argv[i] == "-q":
             quiet_mode=True
-            print("quiet mode")
+            print("quiet mode") # one of the very few things to print out in quiet mode
         elif sys.argv[i] == "-t1":
             force_grid_down_test=True
-            print("grid-down web test mode")
+            debug_print("grid-down web test mode")
+
+    print(tes_version) # one of the very few things to print out in quiet mode
 
     # -----------------------------------------------------------------
     # v15: start the local webserver.  A bind failure (for example port
@@ -393,12 +495,14 @@ if __name__ == "__main__":
         tes_web.start_web_server(
             get_pw,
             command_callback=handle_web_command,
-            grid_status_override=("DOWN" if force_grid_down_test else None)
+            grid_status_override=("DOWN" if force_grid_down_test else None),
+            quiet=quiet_mode,
+            version=tes_version
         )
     except Exception as e:
-        print("tes_web: webserver failed to start: %s" % e)
+        debug_print("tes_web: webserver failed to start: %s" % e)
 
     start_loop()
 
-print("module loaded")
+debug_print("module loaded")
 

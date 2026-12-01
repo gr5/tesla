@@ -1,6 +1,6 @@
 # tes_web.py
 #
-# Self-contained webserver for tes.py (tes v15).
+# Self-contained webserver for tes.py.
 #
 # It hosts:
 #   GET  /      -> the single-file HTML/JS/CSS status page
@@ -24,6 +24,27 @@ from urllib.parse import parse_qs, urlparse
 # ---------------------------------------------------------------------------
 WEB_HOST = "0.0.0.0"   # all interfaces on the SBC
 WEB_PORT = 8080           # http://<sbc-ip>/  (change to e.g. 8080 if not run as root)
+
+# Populated by start_web_server() from tes.py so tes_web's own console output
+# honors the same quiet_mode flag.
+_QUIET = False
+_TES_VERSION = "tes v?"
+
+
+def _set_quiet(quiet):
+    global _QUIET
+    _QUIET = bool(quiet)
+
+
+def _set_version(version):
+    global _TES_VERSION
+    if version is not None:
+        _TES_VERSION = str(version)
+
+
+def _debug_print(*args, **kwargs):
+    if not _QUIET:
+        print(*args, **kwargs)
 
 # ---------------------------------------------------------------------------
 # The single-file HTML page (HTML + CSS + JS)
@@ -127,6 +148,19 @@ HTML_PAGE = r"""<!doctype html>
     font-size: .8em;
     margin-top: .4em;
   }
+  .version {
+    color: #7f7f7f;
+    font-size: .75em;
+    margin-top: .2em;
+  }
+  .error-detail {
+    color: #e0a0a0;
+    font-size: .85em;
+    max-width: 90vw;
+    white-space: pre-wrap;
+    margin-top: .5em;
+    text-align: left;
+  }
 </style>
 </head>
 <body>
@@ -162,6 +196,8 @@ HTML_PAGE = r"""<!doctype html>
   </div>
 
   <div id="timestamp" class="timestamp"></div>
+  <div id="tes_version" class="version">Version: __TES_VERSION__</div>
+  <div id="error_detail" class="error-detail" style="display:none;"></div>
 
 <script>
 (function() {
@@ -174,6 +210,8 @@ HTML_PAGE = r"""<!doctype html>
   var frequencyEl = document.getElementById("frequency");
   var ageEl = document.getElementById("age");
   var timestampEl = document.getElementById("timestamp");
+  var versionEl = document.getElementById("tes_version");
+  var errorDetailEl = document.getElementById("error_detail");
   var refreshBtn = document.getElementById("refresh_btn");
 
   var lastFetch = 0;
@@ -203,13 +241,54 @@ HTML_PAGE = r"""<!doctype html>
     return "as of " + s;
   }
 
+  function formatErrors(errors) {
+    if (!errors || !errors.length) return "";
+    return errors.map(function(e) {
+      return (e.sensor || "powerwall") + ": " +
+             (e.error_type || e.type || "error") + " - " +
+             (e.message || e.error || "");
+    }).join("\n");
+  }
+
+  function showError(data, fallback) {
+    var text = "";
+    if (data) {
+      text = data.error_detail || data.error || "";
+      var details = formatErrors(data.errors);
+      if (details) {
+        text += (text ? "\n" : "") + details;
+      }
+    }
+    if (!text && fallback) text = fallback;
+    if (errorDetailEl) {
+      if (text) {
+        errorDetailEl.style.display = "block";
+        errorDetailEl.textContent = text;
+      } else {
+        errorDetailEl.style.display = "none";
+        errorDetailEl.textContent = "";
+      }
+    }
+  }
+
   function update(data) {
-    setGridStatus(data.grid_status);
+    data = data || {};
+    if (versionEl) {
+      versionEl.textContent = data.tes_version ? ("Version: " + data.tes_version) : (versionEl.textContent || "");
+    }
+
+    if (data.error && (!data.grid_status || String(data.grid_status).toUpperCase() === "UNKNOWN")) {
+      setGridStatus("ERROR");
+    } else {
+      setGridStatus(data.grid_status);
+    }
+
     batteryEl.textContent = fmt(data.battery_level, 0) + "%";
     solarEl.textContent = fmt(data.solar_kw, 2) + " kW";
     homeEl.textContent = fmt(data.home_kw, 2) + " kW";
     frequencyEl.textContent = fmt(data.frequency_hz, 2) + " Hz";
     timestampEl.textContent = formatTimestamp(data.timestamp);
+    showError(data, null);
   }
 
   function refresh() {
@@ -220,7 +299,6 @@ HTML_PAGE = r"""<!doctype html>
         return resp.json();
       })
       .then(function(data) {
-        if (data && data.error) throw new Error(data.error);
         update(data || {});
         lastFetch = Date.now();
         ageEl.textContent = "0s ago";
@@ -229,6 +307,7 @@ HTML_PAGE = r"""<!doctype html>
         setGridStatus("ERROR");
         ageEl.textContent = "update failed";
         timestampEl.textContent = err ? err.message : "";
+        showError(null, err ? err.message : "");
       })
       .finally(function() {
         refreshBtn.disabled = false;
@@ -275,49 +354,150 @@ def _to_float(value):
         return None
 
 
+def _powerwall_result(**values):
+    """Build the standard JSON packet shared by every /data response."""
+    result = {
+        "ok": True,
+        "error": None,
+        "error_type": None,
+        "error_detail": None,
+        "errors": [],
+        "tes_version": _TES_VERSION,
+        "timestamp": _now_iso(),
+    }
+    result.update(values)
+    return result
+
+
+def _powerwall_error(error, error_type="error", error_detail=None, errors=None):
+    """Build a detailed failure packet for the web page."""
+    return _powerwall_result(
+        ok=False,
+        error=error,
+        error_type=error_type,
+        error_detail=error_detail,
+        errors=errors or [],
+    )
+
+
 def _get_powerwall_data(pw_getter, grid_status_override=None):
     """Return a JSON-ready dict from the shared pypowerwall object.
 
     grid_status_override is used only by the -t1 test option to make the web
     page show a DOWN grid without changing the real Powerwall state.
+
+    On failure the JSON packet includes:
+      * ok / error / error_type          - top-level failure summary
+      * error_detail                      - human-readable detail
+      * errors[]                          - per-sensor failure detail
+    so the web page can show exactly what failed instead of a generic message.
     """
-    pw = pw_getter()
+    try:
+        pw = pw_getter()
+    except Exception as exc:
+        return _powerwall_error(
+            "Unable to access the shared pypowerwall object",
+            "pw_getter_exception",
+            "%s: %s" % (type(exc).__name__, exc),
+        )
+
     if not pw:
-        return {"error": "powerwall not connected", "timestamp": _now_iso()}
+        return _powerwall_error(
+            "Powerwall object has not been created yet",
+            "no_powerwall_object",
+            "pw_getter() returned %r. tes.py will create the object during the next loop." % (pw,),
+        )
 
     with _PW_LOCK:
+        # 1) Connection/session check
         try:
-            if not pw.is_connected():
-                return {"error": "powerwall not connected", "timestamp": _now_iso()}
-
-            status = pw.grid_status()
-            if grid_status_override is not None:
-                status = grid_status_override
-            grid = _to_float(pw.grid())
-            solar = _to_float(pw.solar())
-            home = _to_float(pw.home())
-            level = _to_float(pw.level())
-
-            # Frequency is only available from the verbose battery payload.
-            freq = None
-            try:
-                a = pw.battery(verbose=True)
-                if isinstance(a, dict) and "frequency" in a:
-                    freq = _to_float(a["frequency"])
-            except Exception:
-                freq = None
-
-            return {
-                "grid_status": str(status) if status is not None else "UNKNOWN",
-                "battery_level": round(level, 1) if level is not None else None,
-                "solar_kw": round(solar / 1000.0, 2) if solar is not None else None,
-                "home_kw": round(home / 1000.0, 2) if home is not None else None,
-                "grid_kw": round(grid / 1000.0, 2) if grid is not None else None,
-                "frequency_hz": round(freq, 2) if freq is not None else None,
-                "timestamp": _now_iso(),
-            }
+            connected = pw.is_connected()
         except Exception as exc:
-            return {"error": str(exc), "timestamp": _now_iso()}
+            return _powerwall_error(
+                "Powerwall connection check raised an exception",
+                "is_connected_exception",
+                "%s: %s" % (type(exc).__name__, exc),
+            )
+        if not connected:
+            return _powerwall_error(
+                "Powerwall is not connected",
+                "powerwall_not_connected",
+                "pw.is_connected() returned False. tes.py should request a new session on its next loop.",
+            )
+
+        # 2) Read each sensor independently so a single failed call still
+        #    leaves the rest of the packet populated with partial data.
+        sensor_errors = []
+
+        def _read_sensor(name, func, converter=None):
+            try:
+                value = func()
+            except Exception as exc:
+                sensor_errors.append({
+                    "sensor": name,
+                    "error_type": type(exc).__name__,
+                    "message": str(exc),
+                })
+                return None
+            if value is None:
+                sensor_errors.append({
+                    "sensor": name,
+                    "error_type": "NoResponse",
+                    "message": "Powerwall API call returned no data",
+                })
+                return None
+            if converter is not None:
+                try:
+                    return converter(value)
+                except Exception as exc:
+                    sensor_errors.append({
+                        "sensor": name,
+                        "error_type": type(exc).__name__,
+                        "message": "Could not convert %r: %s" % (value, exc),
+                    })
+                    return None
+            return value
+
+        status = _read_sensor("grid_status", pw.grid_status)
+        if grid_status_override is not None:
+            status = grid_status_override
+        grid = _read_sensor("grid", pw.grid, float)
+        solar = _read_sensor("solar", pw.solar, float)
+        home = _read_sensor("home", pw.home, float)
+        level = _read_sensor("level", pw.level, float)
+
+        # Frequency is only available from the verbose battery payload.
+        freq = None
+        battery_verbose = _read_sensor("battery_verbose", lambda: pw.battery(verbose=True))
+        if isinstance(battery_verbose, dict) and "frequency" in battery_verbose:
+            freq = _to_float(battery_verbose["frequency"])
+        elif battery_verbose is not None:
+            sensor_errors.append({
+                "sensor": "battery_verbose",
+                "error_type": "MissingFrequency",
+                "message": "battery(verbose=True) payload did not include a 'frequency' field",
+            })
+
+        result = _powerwall_result(
+            grid_status=str(status) if status is not None else "UNKNOWN",
+            battery_level=round(level, 1) if level is not None else None,
+            solar_kw=round(solar / 1000.0, 2) if solar is not None else None,
+            home_kw=round(home / 1000.0, 2) if home is not None else None,
+            grid_kw=round(grid / 1000.0, 2) if grid is not None else None,
+            frequency_hz=round(freq, 2) if freq is not None else None,
+        )
+
+        if sensor_errors:
+            result["ok"] = False
+            result["error"] = "Partial powerwall data (%d sensor call(s) failed)" % len(sensor_errors)
+            result["error_type"] = "sensor_failure"
+            result["error_detail"] = "; ".join(
+                "%s: %s - %s" % (e["sensor"], e["error_type"], e["message"])
+                for e in sensor_errors
+            )
+            result["errors"] = sensor_errors
+
+        return result
 
 
 def _parse_command(raw, content_type):
@@ -367,19 +547,33 @@ def _make_handler(pw_getter, command_callback, grid_status_override=None):
         def do_GET(self):
             path = urlparse(self.path).path
             if path in ("/", "/index.html"):
-                self._send_html(HTML_PAGE)
+                self._send_html(HTML_PAGE.replace("__TES_VERSION__", _TES_VERSION))
             elif path in ("/data", "/data/"):
                 self._send_json(_get_powerwall_data(pw_getter, grid_status_override))
             elif path == "/favicon.ico":
                 self.send_response(204)
                 self.end_headers()
             else:
-                self._send_json({"error": "not found"}, 404)
+                self._send_json({
+                    "ok": False,
+                    "error": "not found",
+                    "error_type": "not_found",
+                    "error_detail": "The requested path is not available on the Tesla web server.",
+                    "tes_version": _TES_VERSION,
+                    "timestamp": _now_iso(),
+                }, 404)
 
         def do_POST(self):
             path = urlparse(self.path).path
             if path not in ("/data", "/data/"):
-                self._send_json({"error": "not found"}, 404)
+                self._send_json({
+                    "ok": False,
+                    "error": "not found",
+                    "error_type": "not_found",
+                    "error_detail": "The requested path is not available on the Tesla web server.",
+                    "tes_version": _TES_VERSION,
+                    "timestamp": _now_iso(),
+                }, 404)
                 return
 
             try:
@@ -391,6 +585,7 @@ def _make_handler(pw_getter, command_callback, grid_status_override=None):
 
             result = {
                 "received": True,
+                "tes_version": _TES_VERSION,
                 "timestamp": _now_iso(),
                 "command": cmd,
             }
@@ -412,22 +607,29 @@ def _make_handler(pw_getter, command_callback, grid_status_override=None):
 
 def start_web_server(pw_getter, command_callback=None,
                      port=WEB_PORT, host=WEB_HOST,
-                     grid_status_override=None):
+                     grid_status_override=None, quiet=False,
+                     version=None):
     """Start the webserver in a daemon thread and return the server object.
+
+    quiet           = if True, suppress tes_web console print() output
+    version         = optional tes_version string to display in the web page
 
     Returns None if the port could not be bound (for example, port 80 without
     root privileges).  A bind failure is deliberately non-fatal so the existing
     tes.py loop continues to run.
     """
+    _set_quiet(quiet)
+    _set_version(version)
+
     handler = _make_handler(pw_getter, command_callback, grid_status_override)
     try:
         httpd = _ThreadingHTTPServer((host, port), handler)
     except OSError as exc:
-        print("tes_web: unable to bind %s:%s (%s). Webserver NOT started." % (host, port, exc))
+        _debug_print("tes_web: unable to bind %s:%s (%s). Webserver NOT started." % (host, port, exc))
         return None
 
     t = threading.Thread(target=httpd.serve_forever, name="tes-web", daemon=True)
     t.start()
     shown_host = host if host not in ("0.0.0.0", "::") else "<sbc-ip>"
-    print("tes_web: webserver started at http://%s:%s/" % (shown_host, port))
+    _debug_print("tes_web: webserver started at http://%s:%s/" % (shown_host, port))
     return httpd
