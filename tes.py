@@ -26,6 +26,7 @@ password=cred.password
 email=cred.email
 host=cred.host
 cache_expire=12
+powerwall_timeout=20  # pypowerwall HTTPS timeout; default is 5s, which can be too short for slow gateway responses
 
 timezone="America/New_York"
 
@@ -86,7 +87,7 @@ def tesla_connect():
     global pw
     debug_print("tesla_connect: creating a new pypowerwall session for host %s" % host)
     try:
-        pw = pypowerwall.Powerwall(host,password,email,timezone,cache_expire)
+        pw = pypowerwall.Powerwall(host,password,email,timezone,cache_expire,timeout=powerwall_timeout)
     except Exception as exc:
         pw = False
         debug_print("tesla_connect: EXCEPTION creating Powerwall object: %s: %s" %
