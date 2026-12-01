@@ -1,5 +1,6 @@
-tes_version="tes v15"
+tes_version="tes v16"
 
+#v16 - Cache is moved from default of 5 seconds to 12 seconds
 #v15 - Make it so that this is now also a webserver (see tes_web.py)
 #v14 - pull out all credentials and secrets into cred.py
 #      fix bug where grid UP messages were not going out at all
@@ -24,6 +25,7 @@ import cred
 password=cred.password
 email=cred.email
 host=cred.host
+cache_expire=12
 
 timezone="America/New_York"
 
@@ -57,7 +59,10 @@ def print_to_string(*args, **kwargs):
 
 def tesla_connect():
     global pw
-    pw = pypowerwall.Powerwall(host,password,email,timezone)
+    pw = pypowerwall.Powerwall(host,password,email,timezone,cache_expire)
+    if pw:
+        if not quiet_mode:
+            print("Just got new api session")
 
 #pass True or False    
 def go_offgrid(b):
@@ -96,8 +101,9 @@ def tesla_loop(b_send_status = False):
     if not pw.is_connected():
         if pw_connected:
             pw_connected=False
-            #notify_vibrate("can't connect to powerwall")
-        time.sleep(120) #wait 2 minutes - powerwall may be rebooting or network down
+            if not quiet_mode:
+                print("can't connect to powerwall - waiting 20 seconds")
+        time.sleep(20) #wait  - powerwall may be rebooting or network down
         return;
 
     pw_connected=True;
