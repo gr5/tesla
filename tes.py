@@ -41,6 +41,7 @@ prev_battery_level=100
 prev_grid_stat="UP" # assume it's up.  Don't notify power is up if we just started up this program
 bPrev_grid_up=True  # assume it's up.  Don't notify power is up if we just started up this program
 quiet_mode=False
+force_grid_down_test=False   # -t1: web /data reports grid DOWN for display testing
 notify_datetime=False
 down_datetime=False
 
@@ -373,6 +374,9 @@ if __name__ == "__main__":
         if sys.argv[i] == "-q":
             quiet_mode=True
             print("quiet mode")
+        elif sys.argv[i] == "-t1":
+            force_grid_down_test=True
+            print("grid-down web test mode")
 
     # -----------------------------------------------------------------
     # v15: start the local webserver.  A bind failure (for example port
@@ -380,7 +384,11 @@ if __name__ == "__main__":
     # -----------------------------------------------------------------
     try:
         import tes_web
-        tes_web.start_web_server(get_pw, command_callback=handle_web_command)
+        tes_web.start_web_server(
+            get_pw,
+            command_callback=handle_web_command,
+            grid_status_override=("DOWN" if force_grid_down_test else None)
+        )
     except Exception as e:
         print("tes_web: webserver failed to start: %s" % e)
 

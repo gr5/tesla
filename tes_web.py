@@ -275,8 +275,12 @@ def _to_float(value):
         return None
 
 
-def _get_powerwall_data(pw_getter):
-    """Return a JSON-ready dict from the shared pypowerwall object."""
+def _get_powerwall_data(pw_getter, grid_status_override=None):
+    """Return a JSON-ready dict from the shared pypowerwall object.
+
+    grid_status_override is used only by the -t1 test option to make the web
+    page show a DOWN grid without changing the real Powerwall state.
+    """
     pw = pw_getter()
     if not pw:
         return {"error": "powerwall not connected", "timestamp": _now_iso()}
@@ -287,6 +291,8 @@ def _get_powerwall_data(pw_getter):
                 return {"error": "powerwall not connected", "timestamp": _now_iso()}
 
             status = pw.grid_status()
+            if grid_status_override is not None:
+                status = grid_status_override
             grid = _to_float(pw.grid())
             solar = _to_float(pw.solar())
             home = _to_float(pw.home())
@@ -327,7 +333,7 @@ def _parse_command(raw, content_type):
     return {k: (v[0] if len(v) == 1 else v) for k, v in parse_qs(text).items()}
 
 
-def _make_handler(pw_getter, command_callback):
+def _make_handler(pw_getter, command_callback, grid_status_override=None):
     class Handler(BaseHTTPRequestHandler):
         server_version = "TeslaWeb/1.0"
 
@@ -363,7 +369,7 @@ def _make_handler(pw_getter, command_callback):
             if path in ("/", "/index.html"):
                 self._send_html(HTML_PAGE)
             elif path in ("/data", "/data/"):
-                self._send_json(_get_powerwall_data(pw_getter))
+                self._send_json(_get_powerwall_data(pw_getter, grid_status_override))
             elif path == "/favicon.ico":
                 self.send_response(204)
                 self.end_headers()
@@ -398,21 +404,22 @@ def _make_handler(pw_getter, command_callback):
                     result["callback_error"] = str(exc)
 
             # POST also returns the same data GET would, as requested.
-            result["data"] = _get_powerwall_data(pw_getter)
+            result["data"] = _get_powerwall_data(pw_getter, grid_status_override)
             self._send_json(result)
 
     return Handler
 
 
 def start_web_server(pw_getter, command_callback=None,
-                     port=WEB_PORT, host=WEB_HOST):
+                     port=WEB_PORT, host=WEB_HOST,
+                     grid_status_override=None):
     """Start the webserver in a daemon thread and return the server object.
 
     Returns None if the port could not be bound (for example, port 80 without
     root privileges).  A bind failure is deliberately non-fatal so the existing
     tes.py loop continues to run.
     """
-    handler = _make_handler(pw_getter, command_callback)
+    handler = _make_handler(pw_getter, command_callback, grid_status_override)
     try:
         httpd = _ThreadingHTTPServer((host, port), handler)
     except OSError as exc:
