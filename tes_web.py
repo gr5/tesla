@@ -84,6 +84,13 @@ HTML_PAGE = r"""<!doctype html>
     font-size: clamp(10px, 1.4vw, 20px);
     margin-bottom: .15em;
   }
+  .powerwall-banner {
+    color: var(--red);
+    font-size: clamp(13px, 1.6vw, 24px);
+    font-weight: 600;
+    letter-spacing: .04em;
+    margin-bottom: .4em;
+  }
   /* Sizes keep the requested 4:2:1 ratio (status = 2x battery = 4x metrics) */
   .status {
     font-size: clamp(60px, 16vw, 220px);
@@ -165,6 +172,8 @@ HTML_PAGE = r"""<!doctype html>
 </head>
 <body>
 
+  <div id="powerwall_banner" class="powerwall-banner" style="display:none;">powerwall not responding temporarily</div>
+
   <div>
     <div class="label">Grid Status</div>
     <div id="grid_status" class="status green">--</div>
@@ -212,6 +221,7 @@ HTML_PAGE = r"""<!doctype html>
   var timestampEl = document.getElementById("timestamp");
   var versionEl = document.getElementById("tes_version");
   var errorDetailEl = document.getElementById("error_detail");
+  var powerwallBannerEl = document.getElementById("powerwall_banner");
   var refreshBtn = document.getElementById("refresh_btn");
 
   var lastFetch = 0;
@@ -223,16 +233,68 @@ HTML_PAGE = r"""<!doctype html>
     return n.toFixed(decimals);
   }
 
+  // Most recently seen good values.  When the Powerwall stops responding,
+  // the page keeps showing these instead of flipping every value to "--".
+  var lastGood = {
+    grid_status: null,
+    battery_level: null,
+    solar_kw: null,
+    home_kw: null,
+    frequency_hz: null,
+    timestamp: null
+  };
+
+  function setPowerwallBanner(show) {
+    if (powerwallBannerEl) {
+      powerwallBannerEl.style.display = show ? "block" : "none";
+    }
+  }
+
+  function isPowerwallUnavailable(data) {
+    if (!data) return false;
+    return data.error_type === "powerwall_not_connected" ||
+           data.error_type === "is_connected_exception" ||
+           data.error_type === "no_powerwall_object";
+  }
+
+  function rememberData(data) {
+    if (!data) return;
+    var gotSensor = false;
+
+    if (data.grid_status && String(data.grid_status).toUpperCase() !== "UNKNOWN") {
+      lastGood.grid_status = String(data.grid_status).toUpperCase();
+      gotSensor = true;
+    }
+
+    var numericSensors = ["battery_level", "solar_kw", "home_kw", "frequency_hz"];
+    for (var i = 0; i < numericSensors.length; i++) {
+      var key = numericSensors[i];
+      var value = data[key];
+      if (value !== null && value !== undefined && !isNaN(Number(value))) {
+        lastGood[key] = Number(value);
+        gotSensor = true;
+      }
+    }
+
+    if (gotSensor && data.timestamp) {
+      lastGood.timestamp = data.timestamp;
+    }
+  }
+
+  function renderLastGood() {
+    setGridStatus(lastGood.grid_status || "--");
+    batteryEl.textContent = fmt(lastGood.battery_level, 0) + "%";
+    solarEl.textContent = fmt(lastGood.solar_kw, 2) + " kW";
+    homeEl.textContent = fmt(lastGood.home_kw, 2) + " kW";
+    frequencyEl.textContent = fmt(lastGood.frequency_hz, 2) + " Hz";
+    timestampEl.textContent = formatTimestamp(lastGood.timestamp);
+  }
+
   function setGridStatus(status) {
     var s = String(status || "--").toUpperCase();
     gridStatusEl.classList.remove("green", "red", "error");
-    if (s === "ERROR") {
-      gridStatusEl.textContent = "Communication Error";
-      gridStatusEl.classList.add("red", "error");
-    } else {
-      gridStatusEl.textContent = status || "--";
-      gridStatusEl.classList.add((s === "DOWN") ? "red" : "green");
-    }
+    gridStatusEl.textContent = status || "--";
+    gridStatusEl.classList.add((s === "DOWN") ? "red" : "green");
   }
 
   function formatTimestamp(iso) {
@@ -277,18 +339,13 @@ HTML_PAGE = r"""<!doctype html>
       versionEl.textContent = data.tes_version ? ("Version: " + data.tes_version) : (versionEl.textContent || "");
     }
 
-    if (data.error && (!data.grid_status || String(data.grid_status).toUpperCase() === "UNKNOWN")) {
-      setGridStatus("ERROR");
-    } else {
-      setGridStatus(data.grid_status);
-    }
+    rememberData(data);
+    setPowerwallBanner(isPowerwallUnavailable(data));
+    renderLastGood();
 
-    batteryEl.textContent = fmt(data.battery_level, 0) + "%";
-    solarEl.textContent = fmt(data.solar_kw, 2) + " kW";
-    homeEl.textContent = fmt(data.home_kw, 2) + " kW";
-    frequencyEl.textContent = fmt(data.frequency_hz, 2) + " Hz";
-    timestampEl.textContent = formatTimestamp(data.timestamp);
-    showError(data, null);
+    // Keep the detailed error panel at the bottom for sensor-level issues;
+    // connection-level issues are shown by the banner above Grid Status.
+    showError(isPowerwallUnavailable(data) ? null : data, null);
   }
 
   function refresh() {
@@ -304,9 +361,12 @@ HTML_PAGE = r"""<!doctype html>
         ageEl.textContent = "0s ago";
       })
       .catch(function(err) {
-        setGridStatus("ERROR");
+        setPowerwallBanner(true);
+        renderLastGood();
         ageEl.textContent = "update failed";
-        timestampEl.textContent = err ? err.message : "";
+        if (!lastGood.timestamp) {
+          timestampEl.textContent = err ? err.message : "";
+        }
         showError(null, err ? err.message : "");
       })
       .finally(function() {
@@ -380,11 +440,15 @@ def _powerwall_error(error, error_type="error", error_detail=None, errors=None):
     )
 
 
-def _get_powerwall_data(pw_getter, grid_status_override=None):
+def _get_powerwall_data(pw_getter, grid_status_override=None,
+                        force_not_connected=False):
     """Return a JSON-ready dict from the shared pypowerwall object.
 
     grid_status_override is used only by the -t1 test option to make the web
     page show a DOWN grid without changing the real Powerwall state.
+
+    force_not_connected is used only by the -t2 test option to make the web
+    page behave exactly as if pw.is_connected() returned False.
 
     On failure the JSON packet includes:
       * ok / error / error_type          - top-level failure summary
@@ -392,6 +456,13 @@ def _get_powerwall_data(pw_getter, grid_status_override=None):
       * errors[]                          - per-sensor failure detail
     so the web page can show exactly what failed instead of a generic message.
     """
+    if force_not_connected:
+        return _powerwall_error(
+            "Powerwall is not connected",
+            "powerwall_not_connected",
+            "pw.is_connected() returned False. tes.py should request a new session on its next loop.",
+        )
+
     try:
         pw = pw_getter()
     except Exception as exc:
@@ -513,7 +584,8 @@ def _parse_command(raw, content_type):
     return {k: (v[0] if len(v) == 1 else v) for k, v in parse_qs(text).items()}
 
 
-def _make_handler(pw_getter, command_callback, grid_status_override=None):
+def _make_handler(pw_getter, command_callback, grid_status_override=None,
+                  force_not_connected=False):
     class Handler(BaseHTTPRequestHandler):
         server_version = "TeslaWeb/1.0"
 
@@ -549,7 +621,8 @@ def _make_handler(pw_getter, command_callback, grid_status_override=None):
             if path in ("/", "/index.html"):
                 self._send_html(HTML_PAGE.replace("__TES_VERSION__", _TES_VERSION))
             elif path in ("/data", "/data/"):
-                self._send_json(_get_powerwall_data(pw_getter, grid_status_override))
+                self._send_json(_get_powerwall_data(
+                    pw_getter, grid_status_override, force_not_connected))
             elif path == "/favicon.ico":
                 self.send_response(204)
                 self.end_headers()
@@ -599,7 +672,8 @@ def _make_handler(pw_getter, command_callback, grid_status_override=None):
                     result["callback_error"] = str(exc)
 
             # POST also returns the same data GET would, as requested.
-            result["data"] = _get_powerwall_data(pw_getter, grid_status_override)
+            result["data"] = _get_powerwall_data(
+                pw_getter, grid_status_override, force_not_connected)
             self._send_json(result)
 
     return Handler
@@ -607,10 +681,13 @@ def _make_handler(pw_getter, command_callback, grid_status_override=None):
 
 def start_web_server(pw_getter, command_callback=None,
                      port=WEB_PORT, host=WEB_HOST,
-                     grid_status_override=None, quiet=False,
-                     version=None):
+                     grid_status_override=None,
+                     force_not_connected=False,
+                     quiet=False, version=None):
     """Start the webserver in a daemon thread and return the server object.
 
+    force_not_connected = if True, /data reports pw.is_connected() == False
+                           for the -t2 display test
     quiet           = if True, suppress tes_web console print() output
     version         = optional tes_version string to display in the web page
 
@@ -621,7 +698,8 @@ def start_web_server(pw_getter, command_callback=None,
     _set_quiet(quiet)
     _set_version(version)
 
-    handler = _make_handler(pw_getter, command_callback, grid_status_override)
+    handler = _make_handler(pw_getter, command_callback,
+                            grid_status_override, force_not_connected)
     try:
         httpd = _ThreadingHTTPServer((host, port), handler)
     except OSError as exc:

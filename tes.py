@@ -43,6 +43,7 @@ prev_battery_level=100
 prev_grid_stat="UP" # assume it's up.  Don't notify power is up if we just started up this program
 bPrev_grid_up=True  # assume it's up.  Don't notify power is up if we just started up this program
 force_grid_down_test=False   # -t1: web /data reports grid DOWN for display testing
+force_disconnect_test=False  # -t2: web /data reports pw.is_connected() == False for display testing
 notify_datetime=False
 down_datetime=False
 
@@ -483,6 +484,9 @@ if __name__ == "__main__":
         elif sys.argv[i] == "-t1":
             force_grid_down_test=True
             debug_print("grid-down web test mode")
+        elif sys.argv[i] == "-t2":
+            force_disconnect_test=True
+            debug_print("powerwall not-connected web test mode")
 
     print(tes_version) # one of the very few things to print out in quiet mode
 
@@ -496,6 +500,7 @@ if __name__ == "__main__":
             get_pw,
             command_callback=handle_web_command,
             grid_status_override=("DOWN" if force_grid_down_test else None),
+            force_not_connected=force_disconnect_test,
             quiet=quiet_mode,
             version=tes_version
         )
