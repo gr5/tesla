@@ -481,6 +481,9 @@ if __name__ == "__main__":
         if sys.argv[i] == "-q":
             quiet_mode=True
             print("quiet mode") # one of the very few things to print out in quiet mode
+        elif sys.argv[i] == "-deb":
+            pypowerwall.set_debug(True)
+            print("pypowerwall debug enabled") # one of the very few things to print out in quiet mode
         elif sys.argv[i] == "-t1":
             force_grid_down_test=True
             debug_print("grid-down web test mode")
