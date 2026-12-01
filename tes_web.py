@@ -72,6 +72,7 @@ HTML_PAGE = r"""<!doctype html>
   }
   .status.green { color: var(--green); }
   .status.red   { color: var(--red); }
+  .status.error { font-size: clamp(30px, 8vw, 110px); }
   .battery {
     font-size: clamp(30px, 8vw, 110px);
     font-weight: 800;
@@ -93,6 +94,9 @@ HTML_PAGE = r"""<!doctype html>
   .metric .label {
     font-size: clamp(9px, 1vw, 16px);
     margin-bottom: .2em;
+  }
+  .freq-note {
+    white-space: nowrap;
   }
   .controls {
     margin-top: .5em;
@@ -147,7 +151,7 @@ HTML_PAGE = r"""<!doctype html>
       <div id="home">-- kW</div>
     </div>
     <div class="metric">
-      <div class="label">Frequency<br>(above 61Hz blocks solar. If bat full)</div>
+      <div class="label">Frequency<br><span class="freq-note">(above 61Hz blocks solar. If bat full)</span></div>
       <div id="frequency">-- Hz</div>
     </div>
   </div>
@@ -183,9 +187,20 @@ HTML_PAGE = r"""<!doctype html>
 
   function setGridStatus(status) {
     var s = String(status || "--").toUpperCase();
-    gridStatusEl.textContent = status || "--";
-    gridStatusEl.classList.remove("green", "red");
-    gridStatusEl.classList.add((s === "DOWN" || s === "ERROR") ? "red" : "green");
+    gridStatusEl.classList.remove("green", "red", "error");
+    if (s === "ERROR") {
+      gridStatusEl.textContent = "Communication Error";
+      gridStatusEl.classList.add("red", "error");
+    } else {
+      gridStatusEl.textContent = status || "--";
+      gridStatusEl.classList.add((s === "DOWN") ? "red" : "green");
+    }
+  }
+
+  function formatTimestamp(iso) {
+    if (!iso) return "";
+    var s = String(iso).replace("T", " ").replace(/[-+]\d{2}:\d{2}\s*$/, "");
+    return "as of " + s;
   }
 
   function update(data) {
@@ -194,7 +209,7 @@ HTML_PAGE = r"""<!doctype html>
     solarEl.textContent = fmt(data.solar_kw, 2) + " kW";
     homeEl.textContent = fmt(data.home_kw, 2) + " kW";
     frequencyEl.textContent = fmt(data.frequency_hz, 2) + " Hz";
-    timestampEl.textContent = data.timestamp ? ("as of " + data.timestamp) : "";
+    timestampEl.textContent = formatTimestamp(data.timestamp);
   }
 
   function refresh() {

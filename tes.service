@@ -1,0 +1,13 @@
+[Unit]
+Description=tesla and tunnel service
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu
+ExecStart=python3 tes.py -q
+# optional items below
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
